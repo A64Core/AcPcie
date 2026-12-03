@@ -30,7 +30,7 @@ COMMON_FLAGS := \
 	-Wno-unused-parameter \
 	-Wno-deprecated-declarations \
 	-Isrc \
-	-I$(KDK_INC) \
+	-isystem $(KDK_INC) \
 	-isysroot $(SDK)
 
 CFLAGS   := $(COMMON_FLAGS)
