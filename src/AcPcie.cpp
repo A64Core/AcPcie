@@ -339,6 +339,8 @@ AcPcie::clearSmmuGbpaAbort (IOService *provider)
   } else if (OSData *data = OSDynamicCast (OSData, prop)) {
     if (data->getLength () >= 8U) {
       smmuBase = AcPcieCore::readLe64 (reinterpret_cast<const uint8_t *> (data->getBytesNoCopy ()));
+    } else if (data->getLength () >= 4U) {
+      smmuBase = AcPcieCore::readLe32 (reinterpret_cast<const uint8_t *> (data->getBytesNoCopy ()));
     }
   }
 
