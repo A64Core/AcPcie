@@ -40,6 +40,10 @@ OSDeclareDefaultStructors (AcPcie)
   virtual IOReturn callPlatformFunction (const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                          void *param3, void *param4) override;
 
+protected:
+  virtual IOReturn setLinkSpeed (tIOPCILinkSpeed linkSpeed, bool retrain) override;
+  virtual IOReturn getLinkSpeed (tIOPCILinkSpeed *linkSpeed) override;
+
 private:
   IOMemoryMap      *mEcamMap                             = nullptr;
   volatile uint8_t *mEcamBase                            = nullptr;
@@ -572,4 +576,19 @@ AcPcie::callPlatformFunction (const OSSymbol *functionName, bool waitForFunction
   }
 
   return super::callPlatformFunction (functionName, waitForFunction, param1, param2, param3, param4);
+}
+
+IOReturn
+AcPcie::setLinkSpeed (tIOPCILinkSpeed linkSpeed, bool retrain)
+{
+  (void)linkSpeed;
+  (void)retrain;
+  return kIOReturnUnsupported;
+}
+
+IOReturn
+AcPcie::getLinkSpeed (tIOPCILinkSpeed *linkSpeed)
+{
+  (void)linkSpeed;
+  return kIOReturnUnsupported;
 }

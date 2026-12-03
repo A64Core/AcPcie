@@ -28,10 +28,6 @@ OSDeclareDefaultStructors (IOPCIHostBridge)
   IOPCIHostBridgeData *bridgeData;
   uint32_t             _domainId;
 
-protected:
-  virtual IOReturn setLinkSpeed (tIOPCILinkSpeed linkSpeed, bool retrain) override;
-  virtual IOReturn getLinkSpeed (tIOPCILinkSpeed *linkSpeed) override;
-
 private:
   bool        childPublished (void *refcon, IOService *newService, IONotifier *notifier);
   IONotifier *_publishNotifier;
