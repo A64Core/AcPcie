@@ -41,6 +41,9 @@ OSDeclareDefaultStructors (AcPcie)
   virtual IOReturn callPlatformFunction (const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2,
                                          void *param3, void *param4) override;
 
+  bool isBuiltInBridge (void) const;
+  void markNubBuiltIn (IOService *nub) const;
+
 protected:
   virtual IOReturn setLinkSpeed (tIOPCILinkSpeed linkSpeed, bool retrain) override;
   virtual IOReturn getLinkSpeed (tIOPCILinkSpeed *linkSpeed) override;
@@ -64,18 +67,19 @@ private:
   const OSSymbol *mInterruptControllerName = nullptr;
   const OSSymbol *mResolvePciIrqSym        = nullptr;
   const OSSymbol *mSetDeviceIrqsSym        = nullptr;
-  IONotifier     *mDevicePublishNotifier   = nullptr;
 
-  bool        configureRanges (IOService *provider);
-  bool        synthesizeFallbackRange (IOService *provider);
-  void        configureInterrupts (IOService *provider);
-  void        clearSmmuGbpaAbort (IOService *provider);
-  uint64_t    readArmIoSocBase (IOService *provider) const;
-  bool        attachInterruptsToNub (IOService *nub, const uint32_t *vectors, uint32_t count);
-  void        markNubBuiltIn (IOService *nub) const;
-  void        markSubtreeBuiltIn (void);
-  bool        isDescendantOfSelf (IORegistryEntry *entry) const;
-  static bool onPciDevicePublished (void *target, void *refCon, IOService *newService, IONotifier *notifier);
+  bool     configureRanges (IOService *provider);
+  bool     synthesizeFallbackRange (IOService *provider);
+  void     configureInterrupts (IOService *provider);
+  void     clearSmmuGbpaAbort (IOService *provider);
+  uint64_t readArmIoSocBase (IOService *provider) const;
+  bool     attachInterruptsToNub (IOService *nub, const uint32_t *vectors, uint32_t count);
+};
+
+class AcPcieDeviceTagger : public IOService {
+OSDeclareDefaultStructors (AcPcieDeviceTagger)
+
+  public : virtual IOService *probe (IOService *provider, SInt32 *score) override;
 };
 
 #define super IOPCIHostBridge
@@ -100,11 +104,6 @@ AcPcie::free (void)
     mEcamMap  = nullptr;
     mEcamBase = nullptr;
     mEcamSize = 0ULL;
-  }
-
-  if (mDevicePublishNotifier != nullptr) {
-    mDevicePublishNotifier->remove ();
-    mDevicePublishNotifier = nullptr;
   }
 
   OSSafeReleaseNULL (mInterruptControllerName);
@@ -455,21 +454,10 @@ AcPcie::configure (IOService *provider)
 bool
 AcPcie::start (IOService *provider)
 {
-  if (mBuiltIn && (mDevicePublishNotifier == nullptr)) {
-    OSDictionary *matching = IOService::serviceMatching ("IOPCIDevice");
-    if (matching != nullptr) {
-      mDevicePublishNotifier = IOService::addMatchingNotification (gIOPublishNotification, matching,
-                                                                   &AcPcie::onPciDevicePublished, this, nullptr, 0);
-      matching->release ();
-    }
-  }
-
   if (!super::start (provider)) {
     IOLog ("AcPcie: IOPCIHostBridge::start failed\n");
     return false;
   }
-
-  markSubtreeBuiltIn ();
 
   IOLog ("AcPcie: started ecam=0x%llx bus=%u..%u\n", (unsigned long long)mEcamPhys, (unsigned)mFirstBus,
          (unsigned)mLastBus);
@@ -479,11 +467,6 @@ AcPcie::start (IOService *provider)
 void
 AcPcie::stop (IOService *provider)
 {
-  if (mDevicePublishNotifier != nullptr) {
-    mDevicePublishNotifier->remove ();
-    mDevicePublishNotifier = nullptr;
-  }
-
   super::stop (provider);
 }
 
@@ -623,6 +606,12 @@ AcPcie::attachInterruptsToNub (IOService *nub, const uint32_t *vectors, uint32_t
   return true;
 }
 
+bool
+AcPcie::isBuiltInBridge (void) const
+{
+  return mBuiltIn;
+}
+
 void
 AcPcie::markNubBuiltIn (IOService *nub) const
 {
@@ -640,71 +629,6 @@ AcPcie::markNubBuiltIn (IOService *nub) const
     nub->setProperty ("built-in", data);
     data->release ();
   }
-}
-
-bool
-AcPcie::isDescendantOfSelf (IORegistryEntry *entry) const
-{
-  if (entry == nullptr) {
-    return false;
-  }
-
-  IORegistryEntry *cur = entry;
-  cur->retain ();
-  bool found = false;
-  for (uint32_t depth = 0U; (depth < 8U) && (cur != nullptr); depth++) {
-    IORegistryEntry *parent = cur->copyParentEntry (gIOServicePlane);
-    cur->release ();
-    cur = parent;
-    if (cur == this) {
-      found = true;
-      break;
-    }
-  }
-  if (cur != nullptr) {
-    cur->release ();
-  }
-
-  return found;
-}
-
-void
-AcPcie::markSubtreeBuiltIn (void)
-{
-  if (!mBuiltIn) {
-    return;
-  }
-
-  IORegistryIterator *iter = IORegistryIterator::iterateOver (this, gIOServicePlane, kIORegistryIterateRecursively);
-  if (iter == nullptr) {
-    return;
-  }
-
-  IORegistryEntry *entry = nullptr;
-  while ((entry = iter->getNextObject ()) != nullptr) {
-    if (IOPCIDevice *dev = OSDynamicCast (IOPCIDevice, entry)) {
-      markNubBuiltIn (dev);
-    }
-  }
-
-  iter->release ();
-}
-
-bool
-AcPcie::onPciDevicePublished (void *target, void *refCon, IOService *newService, IONotifier *notifier)
-{
-  (void)refCon;
-  (void)notifier;
-  AcPcie *self = reinterpret_cast<AcPcie *> (target);
-  if ((self == nullptr) || (newService == nullptr)) {
-    return true;
-  }
-
-  if (self->isDescendantOfSelf (newService)) {
-    self->markNubBuiltIn (newService);
-  }
-
-  return true;
 }
 
 bool
@@ -742,7 +666,6 @@ AcPcie::callPlatformFunction (const OSSymbol *functionName, bool waitForFunction
       uint32_t spi = 0U;
       if (AcPcieCore::resolveLegacyIrq (devNum, pin0, mMatchDevInMap, mInterruptMap, mInterruptMapCount, mPinSpis,
                                         mHasPinSpi, &spi)) {
-        markSubtreeBuiltIn ();
         *outIrq = spi;
         IOLog ("AcPcie: ResolvePCIInterrupt dev=%u pin=%u -> spi=%u\n", devNum, pin0, spi);
         return kIOReturnSuccess;
@@ -780,4 +703,34 @@ AcPcie::getLinkSpeed (tIOPCILinkSpeed *linkSpeed)
 {
   (void)linkSpeed;
   return kIOReturnUnsupported;
+}
+
+OSDefineMetaClassAndStructors (AcPcieDeviceTagger, IOService)
+
+  IOService *AcPcieDeviceTagger::probe (IOService *provider, SInt32 *score)
+{
+  (void)score;
+  if ((provider == nullptr) || (provider->getProperty ("built-in") != nullptr) ||
+      (provider->getProperty ("IOPCITunnelled") != nullptr)) {
+    return nullptr;
+  }
+
+  IORegistryEntry *cur = provider;
+  cur->retain ();
+  for (uint32_t depth = 0U; (depth < 8U) && (cur != nullptr); depth++) {
+    IORegistryEntry *parent = cur->copyParentEntry (gIOServicePlane);
+    cur->release ();
+    cur = parent;
+    if (AcPcie *bridge = OSDynamicCast (AcPcie, cur)) {
+      if (bridge->isBuiltInBridge ()) {
+        bridge->markNubBuiltIn (provider);
+      }
+      break;
+    }
+  }
+  if (cur != nullptr) {
+    cur->release ();
+  }
+
+  return nullptr;
 }
