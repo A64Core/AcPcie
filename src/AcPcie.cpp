@@ -6,6 +6,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
@@ -54,6 +55,7 @@ private:
   uint32_t          mRangeCount                          = 0U;
   uint32_t          mInterruptMapCount                   = 0U;
   bool              mMatchDevInMap                       = false;
+  bool              mBuiltIn                             = true;
   uint32_t          mPinSpis[AcPcieCore::kNumIntxPins]   = {};
   bool              mHasPinSpi[AcPcieCore::kNumIntxPins] = {};
 
@@ -66,8 +68,10 @@ private:
   bool     configureRanges (IOService *provider);
   bool     synthesizeFallbackRange (IOService *provider);
   void     configureInterrupts (IOService *provider);
+  void     clearSmmuGbpaAbort (IOService *provider);
   uint64_t readArmIoSocBase (IOService *provider) const;
   bool     attachInterruptsToNub (IOService *nub, const uint32_t *vectors, uint32_t count);
+  void     markNubBuiltIn (IOService *nub) const;
 };
 
 #define super IOPCIHostBridge
@@ -321,9 +325,79 @@ AcPcie::configureInterrupts (IOService *provider)
   }
 }
 
+void
+AcPcie::clearSmmuGbpaAbort (IOService *provider)
+{
+  uint64_t  smmuBase = 0ULL;
+  OSObject *prop     = provider->getProperty ("smmu-base-phys");
+  if (prop == nullptr) {
+    return;
+  }
+
+  if (OSNumber *num = OSDynamicCast (OSNumber, prop)) {
+    smmuBase = num->unsigned64BitValue ();
+  } else if (OSData *data = OSDynamicCast (OSData, prop)) {
+    if (data->getLength () >= 8U) {
+      smmuBase = AcPcieCore::readLe64 (reinterpret_cast<const uint8_t *> (data->getBytesNoCopy ()));
+    }
+  }
+
+  if (smmuBase == 0ULL) {
+    return;
+  }
+
+  constexpr uint64_t kPageMask     = 0x3FFFULL;
+  constexpr uint32_t kSmmuCr0Off   = 0x20U;
+  constexpr uint32_t kSmmuGbpaOff  = 0x44U;
+  constexpr uint32_t kGbpaAbortBit = (1U << 20);
+  constexpr uint32_t kGbpaUpdate   = (1U << 31);
+
+  uint64_t alignedPa = smmuBase & ~kPageMask;
+  uint64_t pageOff   = smmuBase & kPageMask;
+  uint64_t mapSize   = ((pageOff + 0x1000ULL) > 0x4000ULL) ? 0x8000ULL : 0x4000ULL;
+
+  IOMemoryDescriptor *desc =
+    IOMemoryDescriptor::withPhysicalAddress ((IOPhysicalAddress)alignedPa, (IOByteCount)mapSize, kIODirectionInOut);
+  if (desc == nullptr) {
+    return;
+  }
+
+  IOMemoryMap *map = desc->map (kIOMapInhibitCache);
+  if (map == nullptr) {
+    desc->release ();
+    return;
+  }
+
+  volatile uint8_t  *base    = reinterpret_cast<volatile uint8_t *> (map->getVirtualAddress ()) + pageOff;
+  volatile uint32_t *cr0Reg  = reinterpret_cast<volatile uint32_t *> (base + kSmmuCr0Off);
+  volatile uint32_t *gbpaReg = reinterpret_cast<volatile uint32_t *> (base + kSmmuGbpaOff);
+
+  uint32_t cr0  = *cr0Reg;
+  uint32_t gbpa = *gbpaReg;
+  if (((cr0 & 1U) == 0U) && ((gbpa & kGbpaAbortBit) != 0U)) {
+    for (uint32_t i = 0U; (i < 1000U) && ((*gbpaReg & kGbpaUpdate) != 0U); i++) {
+      IODelay (10U);
+    }
+    uint32_t next = (gbpa & ~kGbpaAbortBit) | kGbpaUpdate;
+    *gbpaReg      = next;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    for (uint32_t i = 0U; (i < 1000U) && ((*gbpaReg & kGbpaUpdate) != 0U); i++) {
+      IODelay (10U);
+    }
+    uint32_t after = *gbpaReg;
+    IOLog ("AcPcie: SMMUv3 GBPA bypass at 0x%llx (0x%08x -> 0x%08x)\n", (unsigned long long)smmuBase, gbpa, after);
+  }
+
+  map->release ();
+  desc->release ();
+}
+
 bool
 AcPcie::configure (IOService *provider)
 {
+  mBuiltIn = (provider->getProperty ("external") == nullptr);
+  clearSmmuGbpaAbort (provider);
+
   if (!super::configure (provider)) {
     IOLog ("AcPcie: IOPCIHostBridge::configure failed\n");
     return false;
@@ -522,9 +596,30 @@ AcPcie::attachInterruptsToNub (IOService *nub, const uint32_t *vectors, uint32_t
   return true;
 }
 
+void
+AcPcie::markNubBuiltIn (IOService *nub) const
+{
+  if (!mBuiltIn || (nub == nullptr)) {
+    return;
+  }
+
+  if ((nub->getProperty ("built-in") != nullptr) || (nub->getProperty ("IOPCITunnelled") != nullptr)) {
+    return;
+  }
+
+  uint8_t zero = 0U;
+  OSData *data = OSData::withBytes (&zero, sizeof (zero));
+  if (data != nullptr) {
+    nub->setProperty ("built-in", data);
+    data->release ();
+  }
+}
+
 bool
 AcPcie::publishNub (IOPCIDevice *nub, UInt32 index)
 {
+  markNubBuiltIn (nub);
+
   if ((nub != nullptr) && (nub->IOService::getProperty (gIOInterruptSpecifiersKey) == nullptr)) {
     uint8_t pin = nub->configRead8 (kIOPCIConfigInterruptPin);
     if ((pin >= 1U) && (pin <= 4U)) {
@@ -567,6 +662,7 @@ AcPcie::callPlatformFunction (const OSSymbol *functionName, bool waitForFunction
       IOService      *nub     = reinterpret_cast<IOService *> (param1);
       const uint32_t *vectors = reinterpret_cast<const uint32_t *> (param2);
       uint32_t        count   = (uint32_t)(uintptr_t)param3;
+      markNubBuiltIn (nub);
       if (attachInterruptsToNub (nub, vectors, count)) {
         return kIOReturnSuccess;
       }
